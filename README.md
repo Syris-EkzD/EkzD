@@ -225,3 +225,30 @@ git diff --check
 ```
 
 These are contributor commands run outside EkzD; they are not frozen or executed by EkzD.
+## Verify an exact committed candidate
+
+`ekzd verify-commit` checks a locally available commit against a canonical frozen
+contract without using the checkout, index, current `HEAD`, or local session.
+The caller supplies an independently retained contract ID and exact native Git
+commit and tree IDs:
+
+```sh
+ekzd verify-commit --repo /path/to/repo --contract /trusted/contract.json \
+  --contract-id <64-lowercase-hex> --commit <full-native-oid> \
+  --tree <full-native-oid> --json
+```
+
+Add `--ref refs/heads/<declared-branch>` to verify that the exact local branch
+ref directly points to the candidate. Without it, branch placement is
+`NOT_REQUESTED`. A structural PASS is not merge approval, CI approval, a clean
+worktree, or proof that a remote branch is current. The contract must pin the
+exact executing EkzD build. Creating a genuine frozen contract still uses the
+existing session and handoff workflow; standalone authority freezing is a
+separate future capability.
+
+Committed mode requires Linux, Python 3.11 or newer, and Git 2.47.0 or newer
+with the required offline, read-only controls. It accepts self-contained bare
+and conventional SHA-1 or SHA-256 repositories with local loose or packed
+objects. It returns `UNAVAILABLE` for shallow, promisor, alternate-object,
+replacement-ref, linked-worktree, or unsupported configuration layouts. It
+does not fetch, repair, or modify the repository.
