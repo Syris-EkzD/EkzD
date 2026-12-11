@@ -199,6 +199,11 @@ class CommittedNativeTests(unittest.TestCase):
         for n in range(8):
             self.f.commit(value="same text " * 300 + str(n))
         self.f.git("repack", "-ad")
+        indexes = list((self.f.repo / ".git/objects/pack").glob("*.idx"))
+        self.assertTrue(indexes)
+        packed = self.f.git("verify-pack", "-v", str(indexes[0]))
+        self.assertTrue(any(len(line.split()) == 7 and line.split()[1] == "blob"
+                            for line in packed.splitlines()), "fixture did not create a deltified blob")
         self.assertTrue(self.f.verify()["ready"])
 
     def test_authority_and_policy_composition(self):
