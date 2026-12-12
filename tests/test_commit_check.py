@@ -67,6 +67,25 @@ class ReceiptTests(unittest.TestCase):
         self.assertTrue(failed["scope"]["evaluation_complete"])
         self.assertTrue(failed["scope"]["violations"])
 
+    def test_completed_receipt_status_cannot_be_recomputed_into_pass(self):
+        for change in (
+            lambda r: r.update(overall_status="UNAVAILABLE"),
+            lambda r: r.update(overall_status="FAIL"),
+            lambda r: r.update(ready=False),
+            lambda r: r["assurance"].update(committed_structural_authority="UNAVAILABLE"),
+            lambda r: r.update(completed_at=None),
+        ):
+            with self.subTest(change=change):
+                receipt = copy.deepcopy(self.good)
+                change(receipt)
+                completed = _finalize(receipt)
+                self.assertEqual(completed["overall_status"], "UNAVAILABLE")
+                self.assertFalse(completed["ready"])
+        receipt = copy.deepcopy(self.good)
+        receipt["checks"][0].update(status="FAIL", code="CONTRACT_ID_MISMATCH")
+        receipt["assurance"]["committed_structural_authority"] = "FAIL"
+        self.assertEqual(_finalize(receipt)["overall_status"], "FAIL")
+
     def test_contract_duplicate_and_noncanonical_rejected(self):
         raw = self.fixture.contract_path.read_bytes()
         self.fixture.contract_path.write_bytes(raw.replace(b'"baseline":', b'"baseline":"duplicate","baseline":', 1))

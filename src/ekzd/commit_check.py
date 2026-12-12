@@ -151,8 +151,12 @@ def _receipt(contract_id_expected: str, candidate: str, tree: str, ref: str | No
     }
 
 
-def _finalize(receipt: dict) -> dict:
-    receipt["ready"] = False
+def _finalize(receipt: dict, *, internal: bool = False) -> dict:
+    """Build an internal result or reject contradictory completed evidence."""
+    reported_status = receipt.get("overall_status")
+    reported_ready = receipt.get("ready")
+    reported_assurance = (receipt.get("assurance") or {}).get("committed_structural_authority") if isinstance(receipt.get("assurance"), dict) else None
+    reported_completion = receipt.get("completed_at")
     try:
         statuses = {item["name"]: item["status"] for item in receipt["checks"]}
     except (KeyError, TypeError, ValueError):
@@ -215,18 +219,22 @@ def _finalize(receipt: dict) -> dict:
                      (ref_data.get("requested") == "refs/heads/" + contract.get("declared_branch")
                       and ref_data.get("observed_start") == git.get("candidate_commit")
                       and ref_data.get("observed_end") == git.get("candidate_commit"))))
-    if not valid:
-        receipt["overall_status"] = "FAIL" if any(status == "FAIL" for status in statuses.values()) else "UNAVAILABLE"
-    elif any(status == "FAIL" for status in statuses.values()):
-        receipt["overall_status"] = "FAIL"
-    elif complete and all(statuses[name] == "PASS" for name in mandatory):
-        receipt["overall_status"] = "PASS"
-        receipt["ready"] = True
-    else:
-        receipt["overall_status"] = "UNAVAILABLE"
-    assurance["committed_structural_authority"] = receipt["overall_status"]
+    failure = any(status == "FAIL" for status in statuses.values())
+    calculated_status = ("FAIL" if failure else "PASS" if complete and all(statuses[name] == "PASS" for name in mandatory)
+                         else "UNAVAILABLE")
+    calculated_ready = calculated_status == "PASS"
+    if not internal and not (isinstance(reported_completion, str) and bool(reported_completion)
+                             and reported_status == calculated_status
+                             and reported_ready is calculated_ready
+                             and reported_assurance == calculated_status):
+        calculated_status = "FAIL" if failure else "UNAVAILABLE"
+        calculated_ready = False
+    receipt["overall_status"] = calculated_status
+    receipt["ready"] = calculated_ready
+    assurance["committed_structural_authority"] = calculated_status
     receipt["assurance"] = assurance
-    receipt["completed_at"] = utc_now()
+    if internal:
+        receipt["completed_at"] = utc_now()
     return receipt
 
 
@@ -437,7 +445,7 @@ def verify_commit(repo: Path, contract_path: Path, expected_id: str, candidate: 
             # object is retained alongside a conclusive ref violation.
             reader.close()
             reader = None
-            return _finalize(receipt)
+            return _finalize(receipt, internal=True)
 
         stage = "state-binding"
         # C01: terminate the initial native reader before the final storage preflight.
@@ -450,10 +458,10 @@ def verify_commit(repo: Path, contract_path: Path, expected_id: str, candidate: 
                     raise EvidenceError("STATE_CHANGED", "Frozen authority changed during verification.", "FAIL")
                 if runtime_identity() != identity:
                     raise EvidenceError("STATE_CHANGED", "Executing runtime changed during verification.", "FAIL")
-                if (native.admin / "config").read_bytes() != native.initial_config:
-                    raise EvidenceError("STATE_CHANGED", "Repository configuration changed.", "FAIL")
                 if native.preflight() != native.profile:
                     raise EvidenceError("STATE_CHANGED", "Repository storage or configuration changed.", "FAIL")
+                if (native.admin / "config").read_bytes() != native.initial_config:
+                    raise EvidenceError("STATE_CHANGED", "Repository configuration changed.", "FAIL")
             except EvidenceError as exc:
                 if exc.code in ("REPOSITORY_UNSUPPORTED", "REPOSITORY_CONFIG_UNSUPPORTED"):
                     raise EvidenceError("STATE_CHANGED", "Repository administration changed during verification.", "FAIL") from exc
@@ -494,4 +502,4 @@ def verify_commit(repo: Path, contract_path: Path, expected_id: str, candidate: 
     finally:
         if reader is not None:
             reader.abort()
-    return _finalize(receipt)
+    return _finalize(receipt, internal=True)

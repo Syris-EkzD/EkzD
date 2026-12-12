@@ -439,21 +439,31 @@ class CommittedNativeTests(unittest.TestCase):
 
     def test_read_only_repositories(self):
         candidate, tree = self.f.commit()
+        admin = self.f.repo / ".git"
         contract_before = (self.f.contract_path.read_bytes(), self.f.contract_path.stat().st_mtime_ns)
         source = self.f.repo / "allowed/a.txt"
         source_before = (source.read_bytes(), source.stat().st_mtime_ns)
         before = {str(p.relative_to(self.f.repo)): (p.stat().st_mtime_ns, p.stat().st_size)
-                  for p in (self.f.repo / ".git").rglob("*") if p.is_file()}
-        for path in (self.f.repo / ".git").rglob("*"):
+                  for p in admin.rglob("*") if p.is_file()}
+        paths = list(admin.rglob("*"))
+        modes = {path: path.stat().st_mode & 0o777 for path in (admin, *paths)}
+        def restore() -> None:
+            admin.chmod(modes[admin])
+            for path in paths:
+                path.chmod(modes[path])
+        self.addCleanup(restore)
+        for path in paths:
             if path.is_dir():
                 path.chmod(0o555)
             elif path.is_file():
                 path.chmod(0o444)
-        self.addCleanup(lambda: [p.chmod(0o755 if p.is_dir() else 0o644)
-                                 for p in (self.f.repo / ".git").rglob("*")])
+        admin.chmod(0o555)
+        self.assertEqual(admin.stat().st_mode & 0o777, 0o555)
+        if os.geteuid() != 0:
+            self.assertFalse(os.access(admin, os.W_OK))
         self.assertTrue(self.f.verify(candidate=candidate, tree=tree)["ready"])
         after = {str(p.relative_to(self.f.repo)): (p.stat().st_mtime_ns, p.stat().st_size)
-                 for p in (self.f.repo / ".git").rglob("*") if p.is_file()}
+                 for p in admin.rglob("*") if p.is_file()}
         self.assertEqual(before, after)
         self.assertEqual(contract_before, (self.f.contract_path.read_bytes(), self.f.contract_path.stat().st_mtime_ns))
         self.assertEqual(source_before, (source.read_bytes(), source.stat().st_mtime_ns))
@@ -501,6 +511,27 @@ class CommittedNativeTests(unittest.TestCase):
             if calls == 1:
                 self.f.git("config", "core.filemode", "false")
         with patch.object(ObjectReader, "close", change):
+            self.assert_code(self.f.verify(), "FAIL", "STATE_CHANGED")
+
+    def test_config_path_is_validated_before_final_byte_read(self):
+        self.f.commit()
+        config = self.f.repo / ".git/config"
+        moved = self.f.repo / ".git/config-saved"
+        original_close = ObjectReader.close
+        original_read = Path.read_bytes
+        calls = 0
+        def redirect(reader):
+            nonlocal calls
+            original_close(reader)
+            calls += 1
+            if calls == 1:
+                config.rename(moved)
+                config.symlink_to(moved)
+        def guarded_read(path):
+            if path == config and path.is_symlink():
+                raise AssertionError("redirected configuration read before preflight")
+            return original_read(path)
+        with patch.object(ObjectReader, "close", redirect), patch.object(Path, "read_bytes", guarded_read):
             self.assert_code(self.f.verify(), "FAIL", "STATE_CHANGED")
 
     def test_contract_and_runtime_mutation_at_final_boundary(self):
@@ -854,7 +885,14 @@ class CommittedNativeTests(unittest.TestCase):
     def test_native_reader_framing_identity_and_subprocess_failure(self):
         native = NativeGit(self.f.repo)
         oid = self.f.git("rev-parse", "HEAD:allowed/a.txt")
+        other_payload = b"distinct valid native blob"
+        self.f.write("allowed/other.txt", other_payload.decode())
+        other_oid = self.f.git("hash-object", "-w", "allowed/other.txt")
+        self.assertNotEqual(other_oid, oid)
+        self.assertEqual(self.f.git("hash-object", "allowed/other.txt"), other_oid)
         for response, code in ((b"garbled\n", "OBJECT_READ_INCOMPLETE"),
+                               (other_oid.encode() + b" blob " + str(len(other_payload)).encode() + b"\n"
+                                + other_payload + b"\n", "OBJECT_READ_INCOMPLETE"),
                                (oid.encode() + b" blob 4\nnope\n", "OBJECT_CORRUPT"),
                                (oid.encode() + b" blob 4\nno", "OBJECT_READ_INCOMPLETE")):
             with self.subTest(code=code, response=response):
