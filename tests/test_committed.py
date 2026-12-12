@@ -20,7 +20,7 @@ from ekzd.contract import canonical_bytes, compose_contract, contract_id, parse_
 from ekzd.core import HarnessError
 from ekzd.identity import runtime_identity
 from ekzd.session import start_session
-from ekzd.session import finish_session
+from ekzd.session import finish_session, write_state
 
 
 class Fixture:
@@ -224,6 +224,15 @@ class CommittedNativeTests(unittest.TestCase):
         self.f.save_contract()
         self.assert_code(self.f.verify(), "FAIL", "POLICY_DIGEST_MISMATCH")
 
+    def test_replacement_authority_and_direct_schema_rejection(self):
+        original_id = contract_id(self.f.contract)
+        self.f.contract["acceptance"] = ["Different accepted task"]
+        self.f.save_contract()
+        self.assert_code(self.f.verify(expected_id=original_id), "FAIL", "CONTRACT_ID_MISMATCH")
+        self.f.contract["contract_version"] = 999
+        self.f.save_contract()
+        self.assert_code(self.f.verify(), "UNAVAILABLE", "CONTRACT_SCHEMA_UNSUPPORTED")
+
     def test_historical_revert_and_scope(self):
         self.f.commit("forbidden.txt", "bad")
         (self.f.repo / "forbidden.txt").unlink()
@@ -257,6 +266,11 @@ class CommittedNativeTests(unittest.TestCase):
         source.git("add", "-A")
         source.git("commit", "-qm", "rename from forbidden source")
         self.assert_code(source.verify(), "FAIL", "SCOPE_VIOLATION")
+        allowed = Fixture(Path(self.temp.name) / "allowed-rename")
+        (allowed.repo / "allowed/a.txt").rename(allowed.repo / "allowed/renamed.txt")
+        allowed.git("add", "-A")
+        allowed.git("commit", "-qm", "rename within authorized scope")
+        self.assertTrue(allowed.verify()["ready"])
 
     def test_required_missing_blob_and_unrelated_old_blob(self):
         candidate, tree = self.f.commit()
@@ -425,6 +439,9 @@ class CommittedNativeTests(unittest.TestCase):
 
     def test_read_only_repositories(self):
         candidate, tree = self.f.commit()
+        contract_before = (self.f.contract_path.read_bytes(), self.f.contract_path.stat().st_mtime_ns)
+        source = self.f.repo / "allowed/a.txt"
+        source_before = (source.read_bytes(), source.stat().st_mtime_ns)
         before = {str(p.relative_to(self.f.repo)): (p.stat().st_mtime_ns, p.stat().st_size)
                   for p in (self.f.repo / ".git").rglob("*") if p.is_file()}
         for path in (self.f.repo / ".git").rglob("*"):
@@ -438,6 +455,8 @@ class CommittedNativeTests(unittest.TestCase):
         after = {str(p.relative_to(self.f.repo)): (p.stat().st_mtime_ns, p.stat().st_size)
                  for p in (self.f.repo / ".git").rglob("*") if p.is_file()}
         self.assertEqual(before, after)
+        self.assertEqual(contract_before, (self.f.contract_path.read_bytes(), self.f.contract_path.stat().st_mtime_ns))
+        self.assertEqual(source_before, (source.read_bytes(), source.stat().st_mtime_ns))
 
     def test_symbolic_missing_and_changed_ref(self):
         candidate, tree = self.f.commit()
@@ -926,6 +945,27 @@ class CommittedNativeTests(unittest.TestCase):
         self.assertTrue(self.f.verify(candidate=candidate, tree=tree)["ready"])
         self.assert_code(self.f.verify(candidate=candidate, tree=tree, expected_id="0" * 64),
                          "FAIL", "CONTRACT_ID_MISMATCH")
+        with self.assertRaises(HarnessError):
+            finish_session(self.f.repo, accept=True)
+
+    def test_standalone_receipt_cannot_replace_active_session_evidence(self):
+        self.f.write(".gitignore", ".ekzd/local/\n")
+        self.f.git("add", "-A")
+        self.f.git("commit", "-qm", "ignore local state")
+        draft = self.f.repo / ".ekzd/local/draft.toml"
+        draft.parent.mkdir(parents=True, exist_ok=True)
+        draft.write_text('schema_version = 3\nobjective = "Test"\nbranch = "feat/task"\n'
+                         'include = ["allowed/"]\nexclude = []\nsources = ["allowed/a.txt"]\n'
+                         'acceptance = ["Tests pass"]\nguidance = []\n')
+        state = start_session(self.f.repo, draft)
+        self.f.contract = state["contract"]
+        self.f.save_contract()
+        self.f.git("switch", "-qc", "feat/task")
+        candidate, tree = self.f.commit()
+        standalone = self.f.verify(candidate=candidate, tree=tree, ref="refs/heads/feat/task")
+        self.assertTrue(standalone["ready"])
+        state["verification"] = standalone
+        write_state(self.f.repo, state)
         with self.assertRaises(HarnessError):
             finish_session(self.f.repo, accept=True)
 
