@@ -142,3 +142,43 @@ The checksum is not authentication. Replacement of the launcher and manifest tog
 operator, a compromised Python or Git binary, malicious startup behavior before `run.py`, and
 hostile same-user interference are outside the trust model. Human/code review and explicit merge
 authority remain external and mandatory.
+## Committed-candidate verification
+
+`verify-commit` produces a distinct `ekzd.committed-verification` v1 receipt.
+Exit 0 requires `overall_status: PASS`, `ready: true`, complete required
+evidence, a successful final storage binding, and all applicable mandatory
+checks passing. Exit 1 covers `FAIL` and `UNAVAILABLE`; argument errors exit 2.
+With `--json`, recoverable verification outcomes emit one JSON receipt on
+stdout. Consumers must check both the process exit and receipt identities.
+
+The verifier reads all commits reachable from the baseline and candidate. It
+integrity checks the tree and blob closure for the baseline, candidate,
+introduced commits, and each introduced commit's direct parents. Every
+introduced parent edge contributes changed paths, as does the direct
+baseline-to-candidate comparison. The fixed limit is 50 unique introduced
+commits. Paths are matched with the existing literal directory and Python
+`fnmatch` semantics. Receipt path evidence includes base64 of raw Git bytes.
+
+The baseline `.ekzd/project.toml` is read from the validated committed tree.
+Its normalized name, digest, protections, exclusions, and ordered guidance
+must agree with the frozen contract. The candidate may not track
+`.ekzd/local/`. The native reader is terminated after the first pass; a new
+Git process checks every required object after repository and configuration
+preflight is repeated. Repacking identical logical objects remains valid.
+
+The committed Git subprocess environment uses an absolute Git executable,
+explicit administration directory, isolated configuration, disabled lazy
+fetching and replacements, no allowed transport, and no optional locks. The
+repository-local configuration is inspected with includes disabled before
+ordinary repository-aware commands. Only the documented closed inert profile
+is accepted; configuration outside that profile is `UNAVAILABLE`.
+
+The accepted local keys are `core.repositoryformatversion`, `core.bare`,
+`extensions.objectformat` (SHA-1 or SHA-256), `extensions.refstorage` (files),
+`core.filemode`, `core.logallrefupdates`, `core.ignorecase`,
+`core.precomposeunicode`, `core.symlinks`, `core.autocrlf`, `core.eol`,
+`core.safecrlf`, `core.sparsecheckout`, `core.sparsecheckoutcone`,
+`core.commitgraph`, `core.multipackindex`, `core.usereplacerefs`, `index.sparse`,
+`user.name`, `user.email`, and the ordinary `branch.<name>` and
+`remote.<name>` metadata keys enumerated in `committed.py`. Acceleration and
+replacement settings are explicitly overridden in the native Git invocation.
