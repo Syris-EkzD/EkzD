@@ -33,8 +33,17 @@ class ReceiptTests(unittest.TestCase):
             lambda r: r["runtime"].update(actual=None),
             lambda r: r["git"].update(baseline_tree=None),
             lambda r: r["git"].update(commit_count=None),
+            lambda r: r["git"].update(commit_count=51),
+            lambda r: r["git"].update(commit_count=True),
+            lambda r: r["git"].pop("repository_profile"),
+            lambda r: r["git"].update(evidence_boundary="other"),
+            lambda r: r["git"].pop("ancestry_commit_count"),
+            lambda r: r["git"].update(relevant_commit_count="2"),
+            lambda r: r["git"].update(relevant_commit_count=999),
+            lambda r: r["git"].update(validated_object_count=0),
             lambda r: r["git"].update(final_binding_complete=False),
             lambda r: r["scope"].update(historical_path_count=None),
+            lambda r: r["scope"].pop("evaluation_complete"),
             lambda r: r["scope"]["violations"].append({"raw_base64": "YQ=="}),
             lambda r: r["ref"].update(status="PASS"),
         )
@@ -43,6 +52,20 @@ class ReceiptTests(unittest.TestCase):
                 receipt = copy.deepcopy(self.good)
                 change(receipt)
                 self.assertFalse(_finalize(receipt)["ready"])
+
+    def test_complete_receipt_fields_and_failure_progress(self):
+        git = self.good["git"]
+        self.assertEqual(git["repository_profile"], "self-contained-files-v1")
+        self.assertEqual(git["evidence_boundary"], "ancestry-relevant-closure-v1")
+        self.assertGreaterEqual(git["ancestry_commit_count"], git["relevant_commit_count"])
+        self.assertGreaterEqual(git["validated_object_count"], git["ancestry_commit_count"])
+        self.assertTrue(self.good["scope"]["evaluation_complete"])
+        self.assertNotIn("evaluation_complete", git)
+        self.fixture.commit("forbidden.txt", "historical violation")
+        failed = self.fixture.verify()
+        self.assertEqual(failed["overall_status"], "FAIL")
+        self.assertTrue(failed["scope"]["evaluation_complete"])
+        self.assertTrue(failed["scope"]["violations"])
 
     def test_contract_duplicate_and_noncanonical_rejected(self):
         raw = self.fixture.contract_path.read_bytes()

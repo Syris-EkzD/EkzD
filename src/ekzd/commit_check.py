@@ -127,11 +127,15 @@ def _receipt(contract_id_expected: str, candidate: str, tree: str, ref: str | No
                      "provenance": "caller-supplied-expected-id", "declared_branch": None,
                      "max_commits": None, "schema_version": None},
         "runtime": {"expected": None, "actual": None},
-        "git": {"version": None, "object_format": None, "baseline_commit": None,
+        "git": {"version": None, "object_format": None,
+                "repository_profile": "self-contained-files-v1",
+                "evidence_boundary": "ancestry-relevant-closure-v1",
+                "ancestry_commit_count": None, "relevant_commit_count": None,
+                "baseline_commit": None,
                 "baseline_tree": None, "expected_commit": candidate, "candidate_commit": None,
                 "expected_tree": tree, "candidate_tree": None, "commit_count": None,
                 "validated_object_count": 0, "evidence_complete": False,
-                "final_binding_complete": False, "evaluation_complete": False},
+                "final_binding_complete": False},
         "ref": {"requested": ref, "status": "NOT_RUN" if ref else "NOT_REQUESTED",
                 "observed_start": None, "observed_end": None, "remote_freshness": "NOT_ASSESSED"},
         "checks": [{"name": name, "status": "NOT_REQUESTED" if name == "branch-ref" and ref is None else "NOT_RUN",
@@ -139,7 +143,7 @@ def _receipt(contract_id_expected: str, candidate: str, tree: str, ref: str | No
                     "code": "REF_NOT_REQUESTED" if name == "branch-ref" and ref is None else "CHECK_NOT_RUN",
                     "message": "No ref requested." if name == "branch-ref" and ref is None else "Earlier condition prevented this check."}
                    for name in CHECKS],
-        "scope": {"historical_path_count": None, "violations": []},
+        "scope": {"historical_path_count": None, "violations": [], "evaluation_complete": False},
         "assurance": {"committed_structural_authority": "UNAVAILABLE",
                       "worktree_cleanliness": "NOT_ASSESSED", "authenticated_human_approval": "NOT_ASSESSED",
                       "external_ci": "NOT_ASSESSED", "semantic_acceptance": "NOT_ASSESSED"},
@@ -151,55 +155,66 @@ def _finalize(receipt: dict) -> dict:
     receipt["ready"] = False
     try:
         statuses = {item["name"]: item["status"] for item in receipt["checks"]}
-    except (KeyError, TypeError):
+    except (KeyError, TypeError, ValueError):
         statuses = {}
-    mandatory = [name for name in CHECKS if name != "branch-ref" or receipt["ref"]["requested"]]
+    ref_data = receipt.get("ref") if isinstance(receipt.get("ref"), dict) else {}
+    git = receipt.get("git") if isinstance(receipt.get("git"), dict) else {}
+    contract = receipt.get("contract") if isinstance(receipt.get("contract"), dict) else {}
+    runtime = receipt.get("runtime") if isinstance(receipt.get("runtime"), dict) else {}
+    scope = receipt.get("scope") if isinstance(receipt.get("scope"), dict) else {}
+    assurance = receipt.get("assurance") if isinstance(receipt.get("assurance"), dict) else {}
+    checks = receipt.get("checks") if isinstance(receipt.get("checks"), list) else []
+    mandatory = [name for name in CHECKS if name != "branch-ref" or ref_data.get("requested") is not None]
     valid = (receipt.get("receipt_type") == "ekzd.committed-verification"
              and receipt.get("schema_version") == 1 and receipt.get("mode") == "committed-candidate"
-             and len(receipt["checks"]) == len(CHECKS) and set(statuses) == set(CHECKS)
-             and all(isinstance(item, dict) and item.get("required") is (item.get("name") != "branch-ref" or receipt["ref"]["requested"] is not None)
+             and len(checks) == len(CHECKS) and set(statuses) == set(CHECKS)
+             and all(isinstance(item, dict) and item.get("required") is (item.get("name") != "branch-ref" or ref_data.get("requested") is not None)
                      and item.get("status") in ("PASS", "FAIL", "UNAVAILABLE", "NOT_RUN", "NOT_REQUESTED")
-                     and isinstance(item.get("code"), str) and item["code"]
-                     and isinstance(item.get("message"), str) and item["message"]
-                     and (item["status"] != "PASS" or item["code"] == "OK")
-                     for item in receipt["checks"])
+                     and isinstance(item.get("code"), str) and bool(item.get("code"))
+                     and isinstance(item.get("message"), str) and bool(item.get("message"))
+                     and (item.get("status") != "PASS" or item.get("code") == "OK")
+                     for item in checks)
              and all(statuses[name] != "NOT_REQUESTED" for name in mandatory)
-             and (statuses["branch-ref"] == "NOT_REQUESTED") == (receipt["ref"]["requested"] is None)
-             and receipt["ref"]["status"] == statuses["branch-ref"]
-             and receipt["ref"]["remote_freshness"] == "NOT_ASSESSED"
-             and receipt["session_mutated"] is False and receipt["acceptance_recorded"] is False
-             and all(receipt["assurance"][key] == "NOT_ASSESSED" for key in
+             and (statuses["branch-ref"] == "NOT_REQUESTED") == (ref_data.get("requested") is None)
+             and ref_data.get("status") == statuses["branch-ref"]
+             and ref_data.get("remote_freshness") == "NOT_ASSESSED"
+             and receipt.get("session_mutated") is False and receipt.get("acceptance_recorded") is False
+             and all(assurance.get(key) == "NOT_ASSESSED" for key in
                      ("worktree_cleanliness", "authenticated_human_approval", "external_ci", "semantic_acceptance")))
-    git = receipt["git"]
-    contract = receipt["contract"]
-    runtime = receipt["runtime"]
-    width = 40 if git["object_format"] == "sha1" else 64 if git["object_format"] == "sha256" else 0
+    width = 40 if git.get("object_format") == "sha1" else 64 if git.get("object_format") == "sha256" else 0
     exact_oid = lambda value: (isinstance(value, str) and width > 0
                                and re.fullmatch(r"[0-9a-f]{%d}" % width, value) is not None
                                and set(value) != {"0"})
-    complete = (valid and contract["schema_version"] == 3 and contract["max_commits"] == 50
-                and isinstance(contract["declared_branch"], str) and bool(contract["declared_branch"])
-                and re.fullmatch(r"[0-9a-f]{64}", contract["expected_id"] or "") is not None
-                and contract["actual_id"] == contract["expected_id"]
-                and isinstance(runtime["expected"], dict) and isinstance(runtime["actual"], dict)
-                and runtime["expected"] == runtime["actual"]
-                and isinstance(runtime["actual"].get("version"), str) and bool(runtime["actual"]["version"])
-                and re.fullmatch(r"[0-9a-f]{64}", runtime["actual"].get("build_sha256", "")) is not None
-                and isinstance(git["version"], str) and bool(git["version"])
-                and all(exact_oid(git[key]) for key in ("baseline_commit", "baseline_tree", "expected_commit",
+    actual_runtime = runtime.get("actual")
+    expected_id = contract.get("expected_id")
+    complete = (valid and contract.get("schema_version") == 3 and contract.get("max_commits") == 50
+                and isinstance(contract.get("declared_branch"), str) and bool(contract.get("declared_branch"))
+                and isinstance(expected_id, str) and re.fullmatch(r"[0-9a-f]{64}", expected_id) is not None
+                and contract.get("actual_id") == expected_id
+                and isinstance(runtime.get("expected"), dict) and isinstance(actual_runtime, dict)
+                and runtime.get("expected") == actual_runtime
+                and isinstance(actual_runtime.get("version"), str) and bool(actual_runtime.get("version"))
+                and isinstance(actual_runtime.get("build_sha256"), str)
+                and re.fullmatch(r"[0-9a-f]{64}", actual_runtime.get("build_sha256")) is not None
+                and isinstance(git.get("version"), str) and bool(git.get("version"))
+                and git.get("repository_profile") == "self-contained-files-v1"
+                and git.get("evidence_boundary") == "ancestry-relevant-closure-v1"
+                and all(exact_oid(git.get(key)) for key in ("baseline_commit", "baseline_tree", "expected_commit",
                                                        "candidate_commit", "expected_tree", "candidate_tree"))
-                and git["candidate_commit"] == git["expected_commit"]
-                and git["candidate_tree"] == git["expected_tree"]
-                and type(git["commit_count"]) is int and git["commit_count"] >= 0
-                and type(receipt["scope"]["historical_path_count"]) is int
-                and receipt["scope"]["historical_path_count"] >= 0
-                and not receipt["scope"]["violations"]
-                and git["evidence_complete"] is True and git["final_binding_complete"] is True
-                and git["evaluation_complete"] is True
-                and (receipt["ref"]["requested"] is None or
-                     (receipt["ref"]["requested"] == "refs/heads/" + contract["declared_branch"]
-                      and receipt["ref"]["observed_start"] == git["candidate_commit"]
-                      and receipt["ref"]["observed_end"] == git["candidate_commit"])))
+                and git.get("candidate_commit") == git.get("expected_commit")
+                and git.get("candidate_tree") == git.get("expected_tree")
+                and all(type(git.get(key)) is int for key in ("commit_count", "ancestry_commit_count", "relevant_commit_count", "validated_object_count"))
+                and 0 <= git.get("commit_count") <= 50
+                and 1 <= git.get("relevant_commit_count") <= git.get("ancestry_commit_count") <= git.get("validated_object_count")
+                and git.get("commit_count") <= git.get("relevant_commit_count")
+                and type(scope.get("historical_path_count")) is int and scope.get("historical_path_count") >= 0
+                and isinstance(scope.get("violations"), list) and not scope.get("violations")
+                and git.get("evidence_complete") is True and git.get("final_binding_complete") is True
+                and scope.get("evaluation_complete") is True
+                and (ref_data.get("requested") is None or
+                     (ref_data.get("requested") == "refs/heads/" + contract.get("declared_branch")
+                      and ref_data.get("observed_start") == git.get("candidate_commit")
+                      and ref_data.get("observed_end") == git.get("candidate_commit"))))
     if not valid:
         receipt["overall_status"] = "FAIL" if any(status == "FAIL" for status in statuses.values()) else "UNAVAILABLE"
     elif any(status == "FAIL" for status in statuses.values()):
@@ -209,7 +224,8 @@ def _finalize(receipt: dict) -> dict:
         receipt["ready"] = True
     else:
         receipt["overall_status"] = "UNAVAILABLE"
-    receipt["assurance"]["committed_structural_authority"] = receipt["overall_status"]
+    assurance["committed_structural_authority"] = receipt["overall_status"]
+    receipt["assurance"] = assurance
     receipt["completed_at"] = utc_now()
     return receipt
 
@@ -321,6 +337,8 @@ def verify_commit(repo: Path, contract_path: Path, expected_id: str, candidate: 
         introduced = ancestry_c - ancestry_b
         relevant = {contract["baseline"], candidate} | introduced | {
             parent for oid in introduced for parent in commits[oid][1]}
+        receipt["git"].update(ancestry_commit_count=len(ancestry_b | ancestry_c),
+                              relevant_commit_count=len(relevant), commit_count=len(introduced))
         inventories: dict[str, dict[bytes, tuple[str, str]]] = {}
         parsed_trees: dict[str, list[tuple[bytes, str, str]]] = {}
         def inventory(root_oid: str) -> dict[bytes, tuple[str, str]]:
@@ -379,7 +397,6 @@ def verify_commit(repo: Path, contract_path: Path, expected_id: str, candidate: 
             raise EvidenceError("BASELINE_DIVERGED", "Baseline is not an ancestor of candidate.", "FAIL")
         _set(receipt, stage, "PASS", "OK", "Baseline is in validated candidate ancestry.")
         stage = "commit-ceiling"
-        receipt["git"]["commit_count"] = len(introduced)
         if len(introduced) > contract["max_commits"]:
             raise EvidenceError("COMMIT_CEILING_EXCEEDED", "Introduced history exceeds frozen ceiling.", "FAIL")
         _set(receipt, stage, "PASS", "OK", "Introduced commit count is within ceiling.")
@@ -410,10 +427,10 @@ def verify_commit(repo: Path, contract_path: Path, expected_id: str, candidate: 
                     reasons.append("matches-" + key)
             if reasons:
                 receipt["scope"]["violations"].append({**_path(raw_path), "reasons": reasons})
+        receipt["scope"]["evaluation_complete"] = True
         if receipt["scope"]["violations"]:
             raise EvidenceError("SCOPE_VIOLATION", "Historical paths violate frozen scope.", "FAIL")
         _set(receipt, stage, "PASS", "OK", "Complete historical and final path scope satisfies contract.")
-        receipt["git"]["evaluation_complete"] = True
 
         if initial_ref_issue is not None:
             # Structural evidence is still evaluated so an independent missing
@@ -427,28 +444,36 @@ def verify_commit(repo: Path, contract_path: Path, expected_id: str, candidate: 
         required = dict(reader.required)
         reader.close()
         reader = None
-        if contract_path.read_bytes() != contract_raw or contract_id(contract) != expected_id:
-            raise EvidenceError("STATE_CHANGED", "Frozen authority changed during verification.", "FAIL")
-        if runtime_identity() != identity:
-            raise EvidenceError("STATE_CHANGED", "Executing runtime changed during verification.", "FAIL")
-        current_storage = tuple((path.stat().st_dev, path.stat().st_ino)
-                                for path in (native.root, native.admin, native.objects, native.git))
-        if current_storage != native.profile[:4]:
-            raise EvidenceError("STATE_CHANGED", "Repository administration storage changed.", "FAIL")
-        if (native.admin / "config").read_bytes() != native.initial_config:
-            raise EvidenceError("STATE_CHANGED", "Repository configuration changed.", "FAIL")
-        if native.preflight() != native.profile:
-            raise EvidenceError("STATE_CHANGED", "Repository storage or configuration changed.", "FAIL")
-        if ref is not None:
+        def material_observation() -> None:
             try:
-                final_ref = native.direct_ref(ref)
+                if contract_path.read_bytes() != contract_raw or contract_id(contract) != expected_id:
+                    raise EvidenceError("STATE_CHANGED", "Frozen authority changed during verification.", "FAIL")
+                if runtime_identity() != identity:
+                    raise EvidenceError("STATE_CHANGED", "Executing runtime changed during verification.", "FAIL")
+                if (native.admin / "config").read_bytes() != native.initial_config:
+                    raise EvidenceError("STATE_CHANGED", "Repository configuration changed.", "FAIL")
+                if native.preflight() != native.profile:
+                    raise EvidenceError("STATE_CHANGED", "Repository storage or configuration changed.", "FAIL")
             except EvidenceError as exc:
-                if exc.code in ("REF_MISSING", "REF_UNSUPPORTED"):
-                    raise EvidenceError("STATE_CHANGED", "Requested ref changed during verification.", "FAIL") from exc
+                if exc.code in ("REPOSITORY_UNSUPPORTED", "REPOSITORY_CONFIG_UNSUPPORTED"):
+                    raise EvidenceError("STATE_CHANGED", "Repository administration changed during verification.", "FAIL") from exc
                 raise
-            receipt["ref"]["observed_end"] = final_ref
-            if final_ref != receipt["ref"]["observed_start"]:
-                raise EvidenceError("STATE_CHANGED", "Requested ref target changed.", "FAIL")
+            if ref is not None:
+                try:
+                    observed = native.direct_ref(ref)
+                except EvidenceError as exc:
+                    status = "FAIL" if exc.code in ("REF_MISSING", "REF_UNSUPPORTED") else "UNAVAILABLE"
+                    receipt["ref"]["status"] = status
+                    _set(receipt, "branch-ref", status, "STATE_CHANGED" if status == "FAIL" else exc.code,
+                         "Requested ref changed during verification." if status == "FAIL" else str(exc))
+                    raise EvidenceError("STATE_CHANGED" if status == "FAIL" else exc.code,
+                                        "Requested ref changed during verification." if status == "FAIL" else str(exc), status) from exc
+                receipt["ref"]["observed_end"] = observed
+                if observed != candidate:
+                    receipt["ref"]["status"] = "FAIL"
+                    _set(receipt, "branch-ref", "FAIL", "STATE_CHANGED", "Requested ref target changed.")
+                    raise EvidenceError("STATE_CHANGED", "Requested ref target changed.", "FAIL")
+        material_observation()
         fresh = ObjectReader(native)
         reader = fresh
         for oid, kind in required.items():
@@ -457,6 +482,7 @@ def verify_commit(repo: Path, contract_path: Path, expected_id: str, candidate: 
         reader = None
         if fresh.required != required:
             raise EvidenceError("OBJECT_READ_INCOMPLETE", "Final required-object inventory differs.")
+        material_observation()
         receipt["git"]["final_binding_complete"] = True
         _set(receipt, stage, "PASS", "OK", "Fresh Git reader revalidated all required objects and bindings.")
     except EvidenceError as exc:

@@ -47,21 +47,40 @@ def _regular(path: Path, *, directory: bool = False, optional: bool = False) -> 
 
 def _tree_files(root: Path) -> None:
     """Reject administration symlinks and special files before native interpretation."""
-    for base, dirs, files in os.walk(root, followlinks=False):
-        for name in dirs + files:
-            path = Path(base, name)
-            mode = path.lstat().st_mode
-            if not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
-                raise EvidenceError("REPOSITORY_UNSUPPORTED", "Repository storage has a redirect or special file.")
+    _regular(root, directory=True)
+    def failed(exc: OSError) -> None:
+        raise EvidenceError("REPOSITORY_UNSUPPORTED", "Repository storage traversal failed.") from exc
+    try:
+        for base, dirs, files in os.walk(root, followlinks=False, onerror=failed):
+            for name in dirs + files:
+                path = Path(base, name)
+                try:
+                    mode = path.lstat().st_mode
+                except OSError as exc:
+                    raise EvidenceError("REPOSITORY_UNSUPPORTED", "Repository storage traversal failed.") from exc
+                if not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
+                    raise EvidenceError("REPOSITORY_UNSUPPORTED", "Repository storage has a redirect or special file.")
+    except OSError as exc:
+        raise EvidenceError("REPOSITORY_UNSUPPORTED", "Repository storage traversal failed.") from exc
+
+
+def _ancestors(path: Path) -> tuple[Path, ...]:
+    """Validate each lexical component without following an administrative redirect."""
+    chain = (path, *path.parents)
+    for component in chain:
+        _regular(component, directory=True)
+    return chain
 
 
 class NativeGit:
     def __init__(self, repo: Path) -> None:
+        self.requested_root = repo.absolute()
+        _ancestors(self.requested_root)
         try:
             self.root = repo.resolve(strict=True)
         except OSError as exc:
             raise EvidenceError("REPOSITORY_UNSUPPORTED", "Explicit repository location is unavailable.") from exc
-        _regular(self.root, directory=True)
+        _ancestors(self.root)
         dotgit = self.root / ".git"
         if dotgit.exists() or dotgit.is_symlink():
             _regular(dotgit, directory=True)
@@ -112,6 +131,16 @@ class NativeGit:
         return result.returncode, result.stdout
 
     def preflight(self) -> tuple:
+        paths = set(_ancestors(self.requested_root)) | set(_ancestors(self.root))
+        for path in (self.admin, self.objects, self.admin / "refs", self.admin / "info",
+                     self.objects / "info", self.objects / "pack"):
+            _regular(path, directory=True)
+            paths.update(_ancestors(path))
+        for path in (self.admin / "HEAD", self.admin / "config", self.git):
+            _regular(path)
+            paths.update(_ancestors(path.parent))
+        if not self.bare:
+            _regular(self.root / ".git", directory=True)
         for name in ("commondir", "shallow", "objects/info/alternates", "objects/info/http-alternates",
                      "info/grafts", "config.worktree"):
             if _regular(self.admin / name, optional=True):
@@ -157,10 +186,11 @@ class NativeGit:
             raise EvidenceError("REPOSITORY_CONFIG_UNSUPPORTED", "Repository format version is inconsistent.")
         self.format = fmt
         self.oid_len = 40 if fmt == "sha1" else 64
-        identity = tuple((p.stat().st_dev, p.stat().st_ino) for p in (self.root, self.admin, self.objects, self.git))
+        identity = tuple((p.lstat().st_dev, p.lstat().st_ino) for p in (self.root, self.admin, self.objects, self.git))
+        ancestry_identity = tuple((str(p), p.lstat().st_dev, p.lstat().st_ino) for p in sorted(paths))
         executable_hash = hashlib.sha256(self.git.read_bytes()).digest()
         observed_version = self._plain("--version").decode("ascii", "strict").strip()
-        return identity + (hashlib.sha256(config).digest(), executable_hash, fmt, observed_version)
+        return identity + (ancestry_identity, hashlib.sha256(config).digest(), executable_hash, fmt, observed_version)
 
     def exact_oid(self, oid: str) -> bool:
         return bool(re.fullmatch(r"[0-9a-f]{%d}" % self.oid_len, oid)) and set(oid) != {"0"}

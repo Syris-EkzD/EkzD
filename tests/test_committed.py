@@ -13,8 +13,8 @@ import zlib
 from pathlib import Path
 from unittest.mock import patch
 
-from ekzd.commit_check import verify_commit
-from ekzd.committed import NativeGit, ObjectReader
+from ekzd.commit_check import _commit, _tree_entries, verify_commit
+from ekzd.committed import EvidenceError, NativeGit, ObjectReader
 from ekzd.candidate import capture_candidate, require_final
 from ekzd.contract import canonical_bytes, compose_contract, contract_id, parse_project, parse_task
 from ekzd.core import HarnessError
@@ -294,6 +294,19 @@ class CommittedNativeTests(unittest.TestCase):
         self.f.git("config", "core.sshCommand", str(script))
         self.assert_code(self.f.verify(), "UNAVAILABLE", "REPOSITORY_CONFIG_UNSUPPORTED")
         self.assertFalse(marker.exists())
+
+    def test_unsafe_include_file_is_not_opened(self):
+        candidate, tree = self.f.commit()
+        included = Path(self.temp.name) / "blocking-include.conf"
+        os.mkfifo(included)
+        self.f.git("config", "include.path", str(included))
+        env = {**os.environ, "PYTHONPATH": str(Path(__file__).parents[1] / "src")}
+        args = [sys.executable, "-m", "ekzd.cli", "verify-commit", "--repo", str(self.f.repo),
+                "--contract", str(self.f.contract_path), "--contract-id", contract_id(self.f.contract),
+                "--commit", candidate, "--tree", tree, "--json"]
+        result = subprocess.run(args, cwd="/", env=env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("REPOSITORY_CONFIG_UNSUPPORTED", result.stdout)
 
     def test_promisor_and_integrity_exception_rejected(self):
         self.f.commit()
@@ -699,6 +712,183 @@ class CommittedNativeTests(unittest.TestCase):
                 shutil.copytree(moved, directory)
         with patch.object(ObjectReader, "close", substitute):
             self.assert_code(self.f.verify(), "FAIL", "STATE_CHANGED")
+
+    def test_final_ref_observed_after_fresh_reader_closes(self):
+        candidate, tree = self.f.commit()
+        self.f.git("branch", "feat/task", candidate)
+        original_close = ObjectReader.close
+        calls = 0
+        def move(reader):
+            nonlocal calls
+            original_close(reader)
+            calls += 1
+            if calls == 2:
+                self.f.git("branch", "-f", "feat/task", self.f.baseline)
+        with patch.object(ObjectReader, "close", move):
+            receipt = self.f.verify(candidate=candidate, tree=tree, ref="refs/heads/feat/task")
+        self.assert_code(receipt, "FAIL", "STATE_CHANGED")
+        self.assertEqual(receipt["ref"]["status"], "FAIL")
+        self.assertEqual(receipt["ref"]["observed_end"], self.f.baseline)
+        self.assertEqual(next(c for c in receipt["checks"] if c["name"] == "branch-ref")["status"], "FAIL")
+
+    def test_material_change_during_fresh_reader_is_observed(self):
+        self.f.commit()
+        original_read = ObjectReader.read
+        readers = 0
+        original_init = ObjectReader.__init__
+        def mark(reader, native):
+            nonlocal readers
+            original_init(reader, native)
+            readers += 1
+            reader.fresh_fixture = readers == 2
+        changed = False
+        def mutate(reader, *args, **kwargs):
+            nonlocal changed
+            result = original_read(reader, *args, **kwargs)
+            if reader.fresh_fixture and not changed:
+                changed = True
+                self.f.git("config", "core.filemode", "false")
+            return result
+        with patch.object(ObjectReader, "__init__", mark), patch.object(ObjectReader, "read", mutate):
+            self.assert_code(self.f.verify(), "FAIL", "STATE_CHANGED")
+        self.assertTrue(changed)
+
+    def test_same_inode_administration_symlink_substitution(self):
+        self.f.commit()
+        original_close = ObjectReader.close
+        calls = 0
+        def redirect(reader):
+            nonlocal calls
+            original_close(reader)
+            calls += 1
+            if calls == 1:
+                objects = self.f.repo / ".git/objects"
+                moved = self.f.repo / ".git/objects-saved"
+                objects.rename(moved)
+                objects.symlink_to(moved, target_is_directory=True)
+        with patch.object(ObjectReader, "close", redirect):
+            self.assert_code(self.f.verify(), "FAIL", "STATE_CHANGED")
+        self.assertEqual((self.f.repo / ".git/objects").stat().st_ino,
+                         (self.f.repo / ".git/objects-saved").stat().st_ino)
+
+    def test_post_reader_contract_runtime_and_administration_changes(self):
+        self.f.commit()
+        original_close = ObjectReader.close
+        for mutation in ("contract", "administration"):
+            with self.subTest(mutation=mutation):
+                calls = 0
+                def change(reader):
+                    nonlocal calls
+                    original_close(reader)
+                    calls += 1
+                    if calls == 2:
+                        if mutation == "contract":
+                            self.f.contract_path.write_bytes(self.f.contract_path.read_bytes() + b" ")
+                        else:
+                            info = self.f.repo / ".git/info"
+                            moved = self.f.repo / ".git/info-saved"
+                            info.rename(moved)
+                            info.symlink_to(moved, target_is_directory=True)
+                with patch.object(ObjectReader, "close", change):
+                    self.assert_code(self.f.verify(), "FAIL", "STATE_CHANGED")
+                if mutation == "contract":
+                    self.f.save_contract()
+                else:
+                    (self.f.repo / ".git/info").unlink()
+                    (self.f.repo / ".git/info-saved").rename(self.f.repo / ".git/info")
+        identity = runtime_identity()
+        different = {**identity, "build_sha256": "a" * 64}
+        with patch("ekzd.commit_check.runtime_identity", side_effect=[identity, identity, different]):
+            self.assert_code(self.f.verify(), "FAIL", "STATE_CHANGED")
+
+    def test_required_administration_traversal_error_fails_closed(self):
+        self.f.commit()
+        with patch("ekzd.committed.os.walk", side_effect=PermissionError("blocked")):
+            self.assert_code(self.f.verify(), "UNAVAILABLE", "REPOSITORY_UNSUPPORTED")
+
+    def test_head_and_info_redirection_rejected(self):
+        candidate, tree = self.f.commit()
+        head = self.f.repo / ".git/HEAD"
+        moved = self.f.repo / ".git/HEAD-saved"
+        head.rename(moved)
+        head.symlink_to(moved)
+        self.assert_code(self.f.verify(candidate=candidate, tree=tree), "UNAVAILABLE", "REPOSITORY_UNSUPPORTED")
+        head.unlink()
+        moved.rename(head)
+        info = self.f.repo / ".git/info"
+        moved_info = self.f.repo / ".git/info-saved"
+        info.rename(moved_info)
+        info.symlink_to(moved_info, target_is_directory=True)
+        self.assert_code(self.f.verify(candidate=candidate, tree=tree), "UNAVAILABLE", "REPOSITORY_UNSUPPORTED")
+
+    def test_corrupt_commit_and_tree_objects(self):
+        for kind in ("commit", "tree"):
+            with self.subTest(kind=kind):
+                fixture = Fixture(Path(self.temp.name) / kind)
+                candidate, tree = fixture.commit()
+                oid = candidate if kind == "commit" else tree
+                loose = fixture.repo / ".git/objects" / oid[:2] / oid[2:]
+                loose.chmod(0o644)
+                loose.write_bytes(zlib.compress(f"{kind} 6\0broken".encode()))
+                self.assert_code(fixture.verify(candidate=candidate, tree=tree), "UNAVAILABLE", "OBJECT_CORRUPT")
+
+    def test_native_reader_framing_identity_and_subprocess_failure(self):
+        native = NativeGit(self.f.repo)
+        oid = self.f.git("rev-parse", "HEAD:allowed/a.txt")
+        for response, code in ((b"garbled\n", "OBJECT_READ_INCOMPLETE"),
+                               (oid.encode() + b" blob 4\nnope\n", "OBJECT_CORRUPT"),
+                               (oid.encode() + b" blob 4\nno", "OBJECT_READ_INCOMPLETE")):
+            with self.subTest(code=code, response=response):
+                reader = ObjectReader(native)
+                reader.proc.kill()
+                reader.proc.wait()
+                reader.proc.stdin.close()
+                reader.proc.stdout.close()
+                reader.proc.stderr.close()
+                import io
+                reader.proc.stdin = io.BytesIO()
+                reader.proc.stdout = io.BytesIO(response)
+                with self.assertRaises(EvidenceError) as raised:
+                    reader.read(oid, "blob")
+                self.assertEqual(raised.exception.code, code)
+                reader.abort()
+        reader = ObjectReader(native)
+        reader.proc.kill()
+        reader.proc.wait()
+        with self.assertRaises(EvidenceError) as raised:
+            reader.close()
+        self.assertEqual(raised.exception.code, "OBJECT_READ_INCOMPLETE")
+
+    def test_malformed_commit_and_tree_structure(self):
+        native = NativeGit(self.f.repo)
+        tree = self.f.git("rev-parse", "HEAD^{tree}").encode()
+        bad_commits = (b"tree " + tree + b"\nparent bad\nauthor A\ncommitter B\n\nbody",
+                       b"tree " + tree + b"\n continuation\nauthor A\ncommitter B\n\nbody",
+                       b"tree " + tree + b"\nauthor A\nauthor B\ncommitter C\n\nbody")
+        for payload in bad_commits:
+            with self.assertRaises(EvidenceError):
+                _commit(payload, native)
+        blob = bytes.fromhex(self.f.git("rev-parse", "HEAD:allowed/a.txt"))
+        for payload in (b"100644 a\0" + blob + b"100644 a\0" + blob,
+                        b"100644 a\0" + blob[:-1], b"160000 link\0" + blob):
+            with self.assertRaises(EvidenceError):
+                _tree_entries(payload, native)
+
+    def test_historical_file_directory_transition(self):
+        original = self.f.repo / "allowed/a.txt"
+        original.unlink()
+        original.mkdir()
+        (original / "child.txt").write_text("child")
+        self.f.git("add", "-A")
+        self.f.git("commit", "-qm", "file to directory")
+        receipt = self.f.verify()
+        self.assertTrue(receipt["ready"], receipt["checks"])
+        self.assertEqual(receipt["scope"]["historical_path_count"], 2)
+        shutil.rmtree(original)
+        original.write_text("file again")
+        self.f.git("add", "-A")
+        self.f.git("commit", "-qm", "directory to file")
+        self.assertTrue(self.f.verify()["ready"])
 
     def test_cli_json_and_invalid_invocation(self):
         candidate, tree = self.f.commit()
