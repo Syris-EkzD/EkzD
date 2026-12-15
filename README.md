@@ -246,9 +246,13 @@ exact executing EkzD build. Creating a genuine frozen contract still uses the
 existing session and handoff workflow; standalone authority freezing is a
 separate future capability.
 
-Committed mode requires Linux, Python 3.11 or newer, and Git 2.47.0 or newer
-with the required offline, read-only controls. It accepts self-contained bare
-and conventional SHA-1 or SHA-256 repositories with local loose or packed
-objects. It returns `UNAVAILABLE` for shallow, promisor, alternate-object,
+Committed mode requires Linux, Python 3.11 or newer, and Git 2.56.1 or newer
+at `/usr/bin/git` with the required offline, read-only controls. Only Git 2.56.1
+has been tested for this mode. Older versions are unsupported. This minimum
+does not apply to existing worker, session, or portable handoff workflows.
+
+Committed mode accepts self-contained bare and conventional SHA-1 or
+SHA-256 repositories with local loose or packed objects. It returns
+`UNAVAILABLE` for shallow, promisor, alternate-object,
 replacement-ref, linked-worktree, or unsupported configuration layouts. It
 does not fetch, repair, or modify the repository.

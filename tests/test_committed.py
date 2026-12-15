@@ -90,6 +90,17 @@ class CommittedNativeTests(unittest.TestCase):
         self.assertEqual(len({c["name"] for c in receipt["checks"]}), 16)
         self.assertFalse(receipt["ready"])
 
+    def test_committed_mode_rejects_git_below_minimum(self):
+        for version in ("2.47.0", "2.55.9", "2.56.0"):
+            with self.subTest(version=version), patch.object(
+                NativeGit, "_plain", return_value=f"git version {version}\n".encode()
+            ) as probe:
+                receipt = self.f.verify()
+                probe.assert_called_once_with("--version")
+                self.assert_code(receipt, "UNAVAILABLE", "GIT_CAPABILITY_UNAVAILABLE")
+                check = next(c for c in receipt["checks"] if c["code"] == "GIT_CAPABILITY_UNAVAILABLE")
+                self.assertEqual(check["message"], "Committed verification requires Git 2.56.1 or newer.")
+
     def test_linear_baseline_bare_and_dirty_worktree(self):
         candidate, tree = self.f.commit()
         result = self.f.verify(candidate=candidate, tree=tree)

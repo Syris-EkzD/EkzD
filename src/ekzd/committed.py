@@ -110,8 +110,8 @@ class NativeGit:
             self.prefix += ["-c", value]
         version = self._plain("--version").decode("ascii", "strict").strip()
         match = re.fullmatch(r"git version (\d+)\.(\d+)\.(\d+)(?:\.[0-9]+)?", version)
-        if not match or tuple(map(int, match.groups())) < (2, 47, 0):
-            raise EvidenceError("GIT_CAPABILITY_UNAVAILABLE", "Git 2.47.0 or newer is required.")
+        if not match or tuple(map(int, match.groups())) < (2, 56, 1):
+            raise EvidenceError("GIT_CAPABILITY_UNAVAILABLE", "Committed verification requires Git 2.56.1 or newer.")
         self.version = version.removeprefix("git version ")
         self.profile = self.preflight()
         self.initial_config = (self.admin / "config").read_bytes()
