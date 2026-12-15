@@ -42,6 +42,15 @@ def parser() -> argparse.ArgumentParser:
     handoff.add_argument("--output", type=Path)
     sub.add_parser("verify", help="Independently verify final structural authority.")
 
+    committed = sub.add_parser("verify-commit", help="Verify an exact committed candidate independently of a session.")
+    committed.add_argument("--repo", type=Path, required=True)
+    committed.add_argument("--contract", type=Path, required=True)
+    committed.add_argument("--contract-id", required=True)
+    committed.add_argument("--commit", required=True)
+    committed.add_argument("--tree", required=True)
+    committed.add_argument("--ref")
+    committed.add_argument("--json", action="store_true")
+
     sub.add_parser("abort", help="Close the active session without acceptance.")
 
     finish = sub.add_parser("finish", help="Accept and close a verified session.")
@@ -66,6 +75,19 @@ def main(argv: list[str] | None = None) -> int:
     if args.command is None:
         argument_parser.print_help()
         return 0
+
+    if args.command == "verify-commit":
+        import json
+        from .commit_check import verify_commit
+
+        receipt = verify_commit(args.repo, args.contract, args.contract_id, args.commit, args.tree, args.ref)
+        if args.json:
+            print(json.dumps(receipt, ensure_ascii=True, separators=(",", ":")))
+        else:
+            print(f"Committed verification: {receipt['overall_status']}")
+            for check in receipt["checks"]:
+                print(f"  {check['name']}: {check['status']} ({check['code']})")
+        return 0 if receipt["ready"] else 1
 
     color = supports_color(sys.stdout)
 
